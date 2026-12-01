@@ -138,15 +138,14 @@ jobs:
           data=pathlib.Path(sys.argv[3])/"Vapor"
           build=data/"cache"/"build"
           rel=target.relative_to(build)
-          if len(rel.parts)<4 or rel.parts[2]!="projects": raise SystemExit(f"unexpected Vapor Cargo target layout: {rel}")
-          host_target=build/rel.parts[0]/rel.parts[1]
-          out=pathlib.Path(sys.argv[2])/"cargo-target-snapshot"/"host-target"
+          if not rel.parts or not target.is_dir(): raise SystemExit(f"unexpected Vapor Cargo target directory: {rel}")
+          out=pathlib.Path(sys.argv[2])/"cargo-target-snapshot"/"target-root"
           out.parent.mkdir(parents=True,exist_ok=True)
-          shutil.copytree(host_target,out)
-          meta={"relative_root":(pathlib.Path("cache/build")/rel.parts[0]/rel.parts[1]).as_posix(),"target_dir":rel.as_posix()}
+          shutil.copytree(target,out)
+          meta={"relative_root":(pathlib.Path("cache/build")/rel).as_posix(),"target_dir":rel.as_posix()}
           (out.parent/"snapshot.json").write_text(json.dumps(meta,indent=2))
           print("Vapor target root:",target)
-          print("Snapshot root:",host_target)
+          print("Snapshot root:",out)
           PY
       - uses: actions/upload-artifact@v4
         with:
@@ -254,7 +253,7 @@ jobs:
           meta=json.loads((base/"snapshot.json").read_text())
           destination=pathlib.Path(os.environ["LOCALAPPDATA"])/"Vapor"/meta["relative_root"]
           if destination.exists(): raise SystemExit("target destination unexpectedly exists before restore")
-          shutil.copytree(base/"host-target",destination)
+          shutil.copytree(base/"target-root",destination)
           root=pathlib.Path(r"C:\vapor-portability\repo"); root.mkdir(parents=True,exist_ok=True)
           (root/"Workspace.vapor.toml").write_text('''schema = 1\n\n[workspace]\nname = "portability-fixture"\norganization = "temporary"\nversion = "0.1.0"\nrepository = "https://example.invalid/portability-fixture"\n\n[workspace.runtime]\ntargets = ["x86_64-pc-windows-gnullvm"]\n\n[toolchain]\nchannel = "stable"\nversion = "1.97.0"\ndate = "2026-07-09"\n\n[[project]]\nname = "portability-fixture"\npath = "."\n''')
           (root/"Cargo.toml").write_text('''[package]\nname = "portability-fixture"\nversion = "0.1.0"\nedition = "2024"\nbuild = "build.rs"\n''')
