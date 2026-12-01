@@ -3,9 +3,14 @@ name: Cargo target portability experiment
 on:
   workflow_dispatch:
     inputs:
-      donor_run_id:
-        description: Existing run whose donor target artifact should be restored
+      build_donor:
+        description: Build a fresh donor snapshot before the consumer
         required: true
+        type: boolean
+        default: false
+      donor_run_id:
+        description: Existing donor run to restore when build_donor is false
+        required: false
         type: string
 
 permissions:
@@ -14,7 +19,7 @@ permissions:
 
 jobs:
   donor:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || inputs.build_donor
     name: Build baseline on Windows runner A
     runs-on: windows-2022
     timeout-minutes: 45
@@ -108,22 +113,27 @@ jobs:
           LOCALAPPDATA="\\\\?\\${local_app_data_windows}" "$installer" toolchain install
           "$installer" superworkspace create --app-root "$VAPOR_HOME"
           "$VAPOR_RELEASE_CLI" --help >/dev/null
-      - name: Create deterministic fixture
+      - name: Create deterministic multi-crate fixture
         shell: bash
         run: |
           set -euo pipefail
           python - <<'PY'
-          import os, pathlib
+          import pathlib
           root=pathlib.Path(r"C:\vapor-portability\repo")
           root.mkdir(parents=True, exist_ok=True)
           (root/"Workspace.vapor.toml").write_text('''schema = 1\n\n[workspace]\nname = "portability-fixture"\norganization = "temporary"\nversion = "0.1.0"\nrepository = "https://example.invalid/portability-fixture"\n\n[workspace.runtime]\ntargets = ["x86_64-pc-windows-gnullvm"]\n\n[toolchain]\nchannel = "stable"\nversion = "1.97.0"\ndate = "2026-07-09"\n\n[[project]]\nname = "portability-fixture"\npath = "."\n''')
-          (root/"Cargo.toml").write_text('''[package]\nname = "portability-fixture"\nversion = "0.1.0"\nedition = "2024"\nbuild = "build.rs"\n''')
-          (root/"Cargo.lock").write_text('''version = 4\n\n[[package]]\nname = "portability-fixture"\nversion = "0.1.0"\n''')
+          (root/"Cargo.toml").write_text('''[workspace]\nmembers = [".", "crates/portable-core", "crates/portable-macro"]\nresolver = "3"\n\n[package]\nname = "portability-fixture"\nversion = "0.1.0"\nedition = "2024"\nbuild = "build.rs"\n\n[dependencies]\nportable-core = { path = "crates/portable-core" }\nportable-macro = { path = "crates/portable-macro" }\nserde = { version = "1", features = ["derive"] }\nserde_json = "1"\n\n[profile.dev]\nincremental = true\n\n[profile.test]\nincremental = true\n''')
           (root/"build.rs").write_text('''fn main() { println!("cargo:rustc-env=BUILDER_SOURCE_ROOT={}", std::env::var("CARGO_MANIFEST_DIR").unwrap()); }\n''')
+          core=root/"crates/portable-core"; (core/"src").mkdir(parents=True, exist_ok=True)
+          (core/"Cargo.toml").write_text('''[package]\nname = "portable-core"\nversion = "0.1.0"\nedition = "2024"\n''')
+          (core/"src/lib.rs").write_text("pub fn stable_dependency_value() -> u64 { 40 }\n")
+          macro=root/"crates/portable-macro"; (macro/"src").mkdir(parents=True, exist_ok=True)
+          (macro/"Cargo.toml").write_text('''[package]\nname = "portable-macro"\nversion = "0.1.0"\nedition = "2024"\n\n[lib]\nproc-macro = true\n''')
+          (macro/"src/lib.rs").write_text('''extern crate proc_macro;\nuse proc_macro::TokenStream;\n#[proc_macro]\npub fn identity(input: TokenStream) -> TokenStream { input }\n''')
+          (root/".cargo").mkdir(exist_ok=True)
+          (root/".cargo/config.toml").write_text('''[build]\nrustflags = ["-Zincremental-info"]\n\n[env]\nRUSTC_BOOTSTRAP = "1"\n''')
           (root/"src").mkdir(exist_ok=True)
-          lines=[f"pub fn value_{i}() -> u64 {{ {i} }}\n" for i in range(800)]
-          lines += ["pub fn selected() -> u64 { 1 }\n", '''#[cfg(test)]\nmod tests {\n    #[test]\n    fn current_source_root_and_value_are_correct() {\n        assert_eq!(env!("BUILDER_SOURCE_ROOT"), std::env::var("EXPECTED_SOURCE_ROOT").unwrap(), "BUILD_SCRIPT_SOURCE_ROOT_STALE");\n        assert_eq!(super::selected(), 1);\n    }\n}\n''']
-          (root/"src/lib.rs").write_text("".join(lines))
+          (root/"src/lib.rs").write_text('''use serde::{Deserialize, Serialize};\n\nportable_macro::identity!(pub fn selected() -> u64 { 1 });\n\n#[derive(Serialize, Deserialize)]\nstruct Record { value: u64 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn restored_graph_and_source_root_are_correct() {\n        assert_eq!(env!("BUILDER_SOURCE_ROOT"), std::env::var("EXPECTED_SOURCE_ROOT").unwrap(), "BUILD_SCRIPT_SOURCE_ROOT_STALE");\n        assert_eq!(super::selected() + portable_core::stable_dependency_value(), 41);\n        let record = super::Record { value: 1 };\n        assert_eq!(serde_json::to_string(&record).unwrap(), "{\\"value\\":1}");\n    }\n}\n''')
           print(root)
           PY
       - name: Build baseline through Vapor and capture exact target root
@@ -132,7 +142,7 @@ jobs:
           set -euo pipefail
           root="$(cygpath -w 'C:\vapor-portability\repo')"
           log="$(cygpath -u "$RUNNER_TEMP")/baseline.log"
-          EXPECTED_SOURCE_ROOT='C:\vapor-portability\repo' RUSTC_BOOTSTRAP=1 RUSTFLAGS=-Zincremental-info "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test 2>&1 | tee "$log"
+          EXPECTED_SOURCE_ROOT='C:\vapor-portability\repo' "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test 2>&1 | tee "$log"
           python - "$log" "$RUNNER_TEMP" "$LOCALAPPDATA" <<'PY'
           import json, pathlib, shutil, sys
           log=pathlib.Path(sys.argv[1]).read_text(errors="replace")
@@ -146,6 +156,12 @@ jobs:
           out=pathlib.Path(sys.argv[2])/"cargo-target-snapshot"/"target-root"
           out.parent.mkdir(parents=True,exist_ok=True)
           shutil.copytree(target,out)
+          source=pathlib.Path(r"C:\vapor-portability\repo")
+          shutil.copy2(source/"Cargo.lock",out.parent/"Cargo.lock")
+          cargo_home=pathlib.Path(sys.argv[3])/"Vapor"/"tools"/"cargo"/"home"
+          registry=cargo_home/"registry"
+          if not registry.is_dir(): raise SystemExit("Vapor-managed Cargo registry was not populated")
+          shutil.copytree(registry,out.parent/"cargo-registry")
           meta={"relative_root":(pathlib.Path("cache/build")/rel).as_posix(),"target_dir":rel.as_posix()}
           (out.parent/"snapshot.json").write_text(json.dumps(meta,indent=2))
           print("Vapor target root:",target)
@@ -165,11 +181,11 @@ jobs:
           python - <<'PY'
           from pathlib import Path
           p=Path(r"C:\vapor-portability\repo\src\lib.rs")
-          s=p.read_text().replace("pub fn selected() -> u64 { 1 }", "pub fn selected() -> u64 { 2 }").replace("assert_eq!(super::selected(), 1);", "assert_eq!(super::selected(), 2);")
+          s=p.read_text().replace("pub fn selected() -> u64 { 1 }", "pub fn selected() -> u64 { 2 }").replace("assert_eq!(super::selected() + portable_core::stable_dependency_value(), 41);", "assert_eq!(super::selected() + portable_core::stable_dependency_value(), 42);")
           p.write_text(s)
           PY
           root="$(cygpath -w 'C:\vapor-portability\repo')"
-          EXPECTED_SOURCE_ROOT='C:\vapor-portability\repo' RUSTC_BOOTSTRAP=1 RUSTFLAGS=-Zincremental-info "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test
+          EXPECTED_SOURCE_ROOT='C:\vapor-portability\repo' "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test
 
   consumer:
     name: Restore on independent Windows runner B
@@ -186,7 +202,7 @@ jobs:
         with:
           name: vapor-managed-cargo-target
           path: ${{ runner.temp }}\cargo-target-snapshot
-          run-id: ${{ inputs.donor_run_id }}
+          run-id: ${{ inputs.donor_run_id || github.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Install signed Vapor and pinned temporary Developer helper
         shell: bash
@@ -255,7 +271,7 @@ jobs:
           LOCALAPPDATA="\\\\?\\${local_app_data_windows}" "$installer" toolchain install
           "$installer" superworkspace create --app-root "$VAPOR_HOME"
           "$VAPOR_RELEASE_CLI" --help >/dev/null
-      - name: Recreate identical source and restore Vapor target tree
+      - name: Recreate source and restore Vapor target tree
         shell: bash
         run: |
           set -euo pipefail
@@ -265,24 +281,53 @@ jobs:
           meta=json.loads((base/"snapshot.json").read_text())
           destination=pathlib.Path(os.environ["LOCALAPPDATA"])/"Vapor"/meta["relative_root"]
           if destination.exists(): raise SystemExit("target destination unexpectedly exists before restore")
-          shutil.copytree(base/"target-root",destination)
-          root=pathlib.Path(r"C:\vapor-portability\repo"); root.mkdir(parents=True,exist_ok=True)
+          shutil.copytree(base/"target-root", destination)
+          root=pathlib.Path(r"C:\vapor-portability\repo"); root.mkdir(parents=True, exist_ok=True)
           (root/"Workspace.vapor.toml").write_text('''schema = 1\n\n[workspace]\nname = "portability-fixture"\norganization = "temporary"\nversion = "0.1.0"\nrepository = "https://example.invalid/portability-fixture"\n\n[workspace.runtime]\ntargets = ["x86_64-pc-windows-gnullvm"]\n\n[toolchain]\nchannel = "stable"\nversion = "1.97.0"\ndate = "2026-07-09"\n\n[[project]]\nname = "portability-fixture"\npath = "."\n''')
-          (root/"Cargo.toml").write_text('''[package]\nname = "portability-fixture"\nversion = "0.1.0"\nedition = "2024"\nbuild = "build.rs"\n''')
-          (root/"Cargo.lock").write_text('''version = 4\n\n[[package]]\nname = "portability-fixture"\nversion = "0.1.0"\n''')
+          (root/"Cargo.toml").write_text('''[workspace]\nmembers = [".", "crates/portable-core", "crates/portable-macro"]\nresolver = "3"\n\n[package]\nname = "portability-fixture"\nversion = "0.1.0"\nedition = "2024"\nbuild = "build.rs"\n\n[dependencies]\nportable-core = { path = "crates/portable-core" }\nportable-macro = { path = "crates/portable-macro" }\nserde = { version = "1", features = ["derive"] }\nserde_json = "1"\n\n[profile.dev]\nincremental = true\n\n[profile.test]\nincremental = true\n''')
+          shutil.copy2(base/"Cargo.lock",root/"Cargo.lock")
           (root/"build.rs").write_text('''fn main() { println!("cargo:rustc-env=BUILDER_SOURCE_ROOT={}", std::env::var("CARGO_MANIFEST_DIR").unwrap()); }\n''')
+          core=root/"crates/portable-core"; (core/"src").mkdir(parents=True, exist_ok=True)
+          (core/"Cargo.toml").write_text('''[package]\nname = "portable-core"\nversion = "0.1.0"\nedition = "2024"\n''')
+          (core/"src/lib.rs").write_text("pub fn stable_dependency_value() -> u64 { 40 }\n")
+          macro=root/"crates/portable-macro"; (macro/"src").mkdir(parents=True, exist_ok=True)
+          (macro/"Cargo.toml").write_text('''[package]\nname = "portable-macro"\nversion = "0.1.0"\nedition = "2024"\n\n[lib]\nproc-macro = true\n''')
+          (macro/"src/lib.rs").write_text('''extern crate proc_macro;\nuse proc_macro::TokenStream;\n#[proc_macro]\npub fn identity(input: TokenStream) -> TokenStream { input }\n''')
+          (root/".cargo").mkdir(exist_ok=True)
+          (root/".cargo/config.toml").write_text('''[build]\nrustflags = ["-Zincremental-info"]\n\n[env]\nRUSTC_BOOTSTRAP = "1"\n''')
           (root/"src").mkdir(exist_ok=True)
-          lines=[f"pub fn value_{i}() -> u64 {{ {i} }}\n" for i in range(800)]
-          lines += ["pub fn selected() -> u64 { 2 }\n", '''#[cfg(test)]\nmod tests {\n    #[test]\n    fn current_source_root_and_value_are_correct() {\n        assert_eq!(env!("BUILDER_SOURCE_ROOT"), std::env::var("EXPECTED_SOURCE_ROOT").unwrap(), "BUILD_SCRIPT_SOURCE_ROOT_STALE");\n        assert_eq!(super::selected(), 2);\n    }\n}\n''']
-          (root/"src/lib.rs").write_text("".join(lines))
-          print("Restored target root:",pathlib.Path(os.environ["LOCALAPPDATA"])/"Vapor"/meta["relative_root"])
+          (root/"src/lib.rs").write_text('''use serde::{Deserialize, Serialize};\n\nportable_macro::identity!(pub fn selected() -> u64 { 2 });\n\n#[derive(Serialize, Deserialize)]\nstruct Record { value: u64 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn restored_graph_and_source_root_are_correct() {\n        assert_eq!(env!("BUILDER_SOURCE_ROOT"), std::env::var("EXPECTED_SOURCE_ROOT").unwrap(), "BUILD_SCRIPT_SOURCE_ROOT_STALE");\n        assert_eq!(super::selected() + portable_core::stable_dependency_value(), 42);\n        let record = super::Record { value: 1 };\n        assert_eq!(serde_json::to_string(&record).unwrap(), "{\\"value\\":1}");\n    }\n}\n''')
+          print("Restored target root:", destination)
           PY
-      - name: Test relocated snapshot at its original path
+      - name: Compare target-only restore with target plus managed Cargo registry
         shell: bash
         run: |
           set -euo pipefail
           root="$(cygpath -w 'C:\vapor-portability\repo')"
-          EXPECTED_SOURCE_ROOT='C:\vapor-portability\repo' RUSTC_BOOTSTRAP=1 RUSTFLAGS=-Zincremental-info "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test
+          cargo_home="$(cygpath -u "$LOCALAPPDATA")/Vapor/tools/cargo/home"
+          python - "$cargo_home" <<'PY'
+          import pathlib, shutil, sys
+          registry=pathlib.Path(sys.argv[1])/"registry"
+          if registry.exists(): shutil.rmtree(registry)
+          print("Cleared registry sources so the target-only case starts cold.")
+          PY
+          echo '=== target-only candidate, Cargo registry intentionally absent ==='
+          EXPECTED_SOURCE_ROOT='C:\vapor-portability\repo' "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test
+          python - <<'PY'
+          import json, os, pathlib, shutil
+          base=pathlib.Path(os.environ["RUNNER_TEMP"])/"cargo-target-snapshot"
+          meta=json.loads((base/"snapshot.json").read_text())
+          target=pathlib.Path(os.environ["LOCALAPPDATA"])/"Vapor"/meta["relative_root"]
+          shutil.rmtree(target)
+          shutil.copytree(base/"target-root",target)
+          cargo_home=pathlib.Path(os.environ["LOCALAPPDATA"])/"Vapor"/"tools"/"cargo"/"home"
+          registry=cargo_home/"registry"
+          if registry.exists(): shutil.rmtree(registry)
+          shutil.copytree(base/"cargo-registry",registry)
+          print("Restored target and registry source mtimes from the same donor artifact.")
+          PY
+          echo '=== target plus Cargo registry candidate ==='
+          EXPECTED_SOURCE_ROOT='C:\vapor-portability\repo' "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test
       - name: Test relocation behavior and identify stale build-script output
         shell: bash
         run: |
@@ -291,7 +336,7 @@ jobs:
           root="$(cygpath -w 'C:\vapor-portability\relocated')"
           log="$(cygpath -u "$RUNNER_TEMP")/relocation.log"
           set +e
-          EXPECTED_SOURCE_ROOT='C:\vapor-portability\relocated' RUSTC_BOOTSTRAP=1 RUSTFLAGS=-Zincremental-info "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test >"$log" 2>&1
+          EXPECTED_SOURCE_ROOT='C:\vapor-portability\relocated' "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test >"$log" 2>&1
           status=$?
           set -e
           cat "$log"
