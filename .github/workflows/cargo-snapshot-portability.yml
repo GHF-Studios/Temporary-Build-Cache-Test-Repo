@@ -34,7 +34,7 @@ jobs:
           "$RUNNER_TEMP/vapor-setup" install --channel stable
           bin="$HOME/.local/share/vapor/apps/vapor/releases/$version/bin/x86_64-unknown-linux-gnu"
           test -x "$bin/vapor"
-          "$bin/vapor-installer" toolchain install
+          "$bin/vapor-installer" dev-env install
           echo "VAPOR_BIN=$bin" >> "$GITHUB_ENV"
       - name: Build Vapor-managed fixtures and snapshot target
         run: |
@@ -85,7 +85,7 @@ jobs:
           const BUILDER_PATH: &str = env!("BUILDER_MANIFEST_DIR");
           #[cfg(test)] mod tests { #[test] fn path_is_current() { assert_eq!(super::BUILDER_PATH, std::env::var("EXPECTED_CHECKOUT").unwrap()); } }
           RS
-          echo "runner=$RUNNER_NAME host=$(hostname)"; uname -a; pacman -Q glibc gcc binutils
+          echo "runner=$RUNNER_NAME"; uname -a; pacman -Q glibc gcc binutils
           "$VAPOR_BIN/vapor" sdk --workspace "$root/incremental" test
           EXPECTED_CHECKOUT="$root/path-sensitive" "$VAPOR_BIN/vapor" sdk --workspace "$root/path-sensitive" test
           mkdir -p "$RUNNER_TEMP/snapshot"
@@ -123,12 +123,12 @@ jobs:
           "$RUNNER_TEMP/vapor-setup" install --channel stable
           bin="$HOME/.local/share/vapor/apps/vapor/releases/$version/bin/x86_64-unknown-linux-gnu"
           test -x "$bin/vapor"
-          "$bin/vapor-installer" toolchain install
+          "$bin/vapor-installer" dev-env install
           echo "VAPOR_BIN=$bin" >> "$GITHUB_ENV"
       - name: Restore target snapshot on second runner and relocate fixture
         run: |
           set -euo pipefail
-          echo "runner=$RUNNER_NAME host=$(hostname)"; uname -a; pacman -Q glibc gcc binutils
+          echo "runner=$RUNNER_NAME"; uname -a; pacman -Q glibc gcc binutils
           restore="$RUNNER_TEMP/restore"; mkdir -p "$restore" "$HOME/.local/share/vapor/cache/build"
           tar -xf "$RUNNER_TEMP/snapshot/cargo-target.tar" -C "$restore"
           cp -a "$restore/cache/build/x86_64-unknown-linux-gnu" "$HOME/.local/share/vapor/cache/build/"
