@@ -177,6 +177,8 @@ jobs:
           shutil.copytree(target,out)
           source=pathlib.Path(r"C:\vapor-portability\repo")
           shutil.copy2(source/"Cargo.lock",out.parent/"Cargo.lock")
+          source_mtimes={p.relative_to(source).as_posix():p.stat().st_mtime_ns for p in source.rglob("*") if p.is_file()}
+          (out.parent/"source-mtimes.json").write_text(json.dumps(source_mtimes,indent=2))
           meta={"relative_root":(pathlib.Path("cache/build")/rel).as_posix(),"target_dir":rel.as_posix()}
           (out.parent/"snapshot.json").write_text(json.dumps(meta,indent=2))
           print("Vapor target root:",target)
@@ -322,6 +324,11 @@ jobs:
               }
           }
           ''')
+          stamps=json.loads((base/"source-mtimes.json").read_text())
+          for relative,mtime_ns in stamps.items():
+              path=root.joinpath(*pathlib.PurePosixPath(relative).parts)
+              os.utime(path,ns=(mtime_ns,mtime_ns))
+          print(f"Restored donor mtimes for {len(stamps)} source and configuration files.")
           print("Restored target root:", destination)
           PY
       - name: Test restored target tree across independent Windows runners
