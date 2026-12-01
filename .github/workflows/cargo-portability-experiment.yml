@@ -327,7 +327,12 @@ jobs:
           for relative,mtime_ns in stamps.items():
               path=root.joinpath(*pathlib.PurePosixPath(relative).parts)
               os.utime(path,ns=(mtime_ns,mtime_ns))
+          restored_files=[p for p in destination.rglob("*") if p.is_file()]
+          common_mtime_ns=__import__("time").time_ns()
+          for path in restored_files:
+              os.utime(path,ns=(common_mtime_ns,common_mtime_ns))
           print(f"Restored donor mtimes for {len(stamps)} source and configuration files.")
+          print(f"Normalized {len(restored_files)} restored target files to one mtime: {common_mtime_ns}.")
           print("Restored target root:", destination)
           PY
       - name: Test restored target tree across independent Windows runners
@@ -336,7 +341,12 @@ jobs:
           set -euo pipefail
           root="$(cygpath -w 'C:\vapor-portability\repo')"
           echo '=== restored Vapor-managed target tree ==='
-          CARGO_LOG='cargo::core::compiler::fingerprint=trace' EXPECTED_SOURCE_ROOT='C:\vapor-portability\repo' "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test
+          log="$(cygpath -u "$RUNNER_TEMP")/restored.log"
+          CARGO_LOG='cargo::core::compiler::fingerprint=trace' EXPECTED_SOURCE_ROOT='C:\vapor-portability\repo' "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test 2>&1 | tee "$log"
+          if grep -F 'Compiling ' "$log"; then
+            echo 'Unexpected compilation for an unchanged restored workspace.' >&2
+            exit 1
+          fi
       - name: Test post-restore incremental behavior after a real source edit
         shell: bash
         run: |
