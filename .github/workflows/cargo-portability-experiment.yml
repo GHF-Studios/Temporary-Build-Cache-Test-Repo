@@ -1,0 +1,281 @@
+name: Cargo target portability experiment
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/cargo-portability-experiment.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  donor:
+    name: Build baseline on Windows runner A
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install signed Vapor and pinned temporary Developer helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, json, os, pathlib, re, subprocess, urllib.request, zipfile
+          origin = "https://vapor.ghf-studios.site"
+          platform = "windows-x86_64"
+          target = "x86_64-pc-windows-gnullvm"
+          key_id = "vapor-release-2026-11-24"
+          raw_key = bytes.fromhex("1e3ab22c2cf6cb7c67cf92ca5a9e242e8fc697c15ed04589da4cbd7ed1842a43")
+          api = f"{origin}/api/updates/v1/vapor/stable/{platform}/latest.json"
+          manifest_bytes = urllib.request.urlopen(api, timeout=30).read(65537)
+          signature_hex = urllib.request.urlopen(api + ".sig", timeout=30).read(256).decode().strip()
+          if len(manifest_bytes) > 65536 or not re.fullmatch(r"[0-9a-f]{128}", signature_hex): raise SystemExit("invalid signed release metadata")
+          manifest = json.loads(manifest_bytes)
+          version = manifest.get("version")
+          if manifest.get("key_id") != key_id or manifest.get("channel") != "stable" or manifest.get("platform") != platform or not re.fullmatch(r"0\.5\.0-pre-alpha-(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", str(version)):
+              raise SystemExit("unexpected signed Vapor release identity")
+          setup = manifest.get("setup", {})
+          expected_url = f"{origin}/api/updates/v1/vapor/releases/{version}/{platform}/vapor-setup.exe"
+          if setup.get("url") != expected_url or not isinstance(setup.get("size"), int) or not re.fullmatch(r"[0-9a-f]{64}", str(setup.get("sha256"))): raise SystemExit("invalid signed setup metadata")
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          key_file = temp / "release-public.der"
+          key_file.write_bytes(bytes.fromhex("302a300506032b6570032100") + raw_key)
+          (temp / "manifest.json").write_bytes(manifest_bytes)
+          (temp / "manifest.sig").write_bytes(bytes.fromhex(signature_hex))
+          subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", str(key_file), "-rawin", "-in", str(temp / "manifest.json"), "-sigfile", str(temp / "manifest.sig")], check=True, stdout=subprocess.DEVNULL)
+          setup_bytes = urllib.request.urlopen(setup["url"], timeout=120).read(setup["size"] + 1)
+          if len(setup_bytes) != setup["size"] or hashlib.sha256(setup_bytes).hexdigest() != setup["sha256"]: raise SystemExit("signed setup executable digest mismatch")
+          bundle_url = "https://github.com/GHF-Studios/Vapor-Client/releases/download/temp-vapor-role-cli-bootstrap-c882131/vapor-role-cli-bootstrap-c882131.zip"
+          bundle_size = 47314759
+          bundle_hash = "ac1bbc12d6395aa8b1464ba28fa067df431081d82f9bdcafe87228f630a3ec49"
+          bundle = urllib.request.urlopen(bundle_url, timeout=180).read(bundle_size + 1)
+          if len(bundle) != bundle_size or hashlib.sha256(bundle).hexdigest() != bundle_hash: raise SystemExit("pinned Developer helper archive digest mismatch")
+          helper_root = temp / "vapor-role-cli-bootstrap"
+          (helper_root / "bin" / target).mkdir(parents=True)
+          helper_zip = zipfile.ZipFile(__import__("io").BytesIO(bundle))
+          allowed = {"bin/x86_64-pc-windows-gnullvm/vapor.exe", "bin/x86_64-pc-windows-gnullvm/vapor-installer.exe", "bin/x86_64-pc-windows-gnullvm/vapor-client-service.exe", "bin/x86_64-pc-windows-gnullvm/libunwind.dll", "bootstrap-manifest.json", "README.txt"}
+          entries = helper_zip.infolist()
+          if len(entries) != len(allowed) or {e.filename for e in entries} != allowed: raise SystemExit("unexpected helper archive members")
+          helper_manifest = json.loads(helper_zip.read("bootstrap-manifest.json"))
+          if helper_manifest.get("artifact") != "vapor-role-cli-bootstrap" or helper_manifest.get("target") != target or helper_manifest.get("source_revision") != "430abd0b38e3e1a0b9a2a4d2e9b961a895a35622": raise SystemExit("temporary Developer helper identity mismatch")
+          for name, metadata in helper_manifest["files"].items():
+              data = helper_zip.read(name)
+              if len(data) != metadata["size"] or hashlib.sha256(data).hexdigest() != metadata["sha256"]: raise SystemExit(f"helper payload digest mismatch: {name}")
+              if name.endswith("/libunwind.dll"):
+                  (temp / "bootstrap" / "bin" / target).mkdir(parents=True, exist_ok=True)
+                  (temp / "bootstrap" / "bin" / target / "libunwind.dll").write_bytes(data)
+              else:
+                  out = helper_root.joinpath(*pathlib.PurePosixPath(name).parts)
+                  out.parent.mkdir(parents=True, exist_ok=True)
+                  out.write_bytes(data)
+          (temp / "bootstrap" / "bin" / target / "vapor-setup.exe").write_bytes(setup_bytes)
+          setup_path = temp / "bootstrap" / "bin" / target / "vapor-setup.exe"
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"VAPOR_BOOTSTRAP_SETUP={subprocess.check_output(['cygpath','-u',str(setup_path)], text=True).strip()}\n")
+              f.write(f"VAPOR_BOOTSTRAP_VERSION={version}\n")
+              f.write(f"VAPOR_HELPER_ROOT={subprocess.check_output(['cygpath','-u',str(helper_root)], text=True).strip()}\n")
+          PY
+      - name: Install Vapor and provision its managed toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$VAPOR_BOOTSTRAP_SETUP" install --channel stable
+          data_root="$(cygpath -u "$LOCALAPPDATA")/Vapor"
+          app_root="$data_root/apps/vapor"
+          test "$(cat "$app_root/active.version")" = "$VAPOR_BOOTSTRAP_VERSION"
+          app_release="$app_root/releases/$VAPOR_BOOTSTRAP_VERSION"
+          export VAPOR_HOME="$(cygpath -w "$app_release")"
+          vapor_bin="$app_release/bin/x86_64-pc-windows-gnullvm"
+          helper_bin="$VAPOR_HELPER_ROOT/bin/x86_64-pc-windows-gnullvm"
+          export VAPOR_RELEASE_CLI="$helper_bin/vapor.exe"
+          installer="$helper_bin/vapor-installer.exe"
+          echo "VAPOR_HOME=$VAPOR_HOME" >> "$GITHUB_ENV"
+          echo "VAPOR_RELEASE_CLI=$VAPOR_RELEASE_CLI" >> "$GITHUB_ENV"
+          echo "VAPOR_INSTALLER=$installer" >> "$GITHUB_ENV"
+          echo "$(cygpath -w "$vapor_bin")" >> "$GITHUB_PATH"
+          export PATH="$vapor_bin:$helper_bin:$PATH"
+          "$installer" toolchain install
+          "$installer" superworkspace create --app-root "$VAPOR_HOME"
+          "$VAPOR_RELEASE_CLI" --help >/dev/null
+      - name: Create deterministic fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, pathlib
+          root=pathlib.Path(r"C:\vapor-portability\repo")
+          root.mkdir(parents=True, exist_ok=True)
+          (root/"Workspace.vapor.toml").write_text('''schema = 1\n\n[workspace]\nname = "portability-fixture"\norganization = "temporary"\nversion = "0.1.0"\nrepository = "https://example.invalid/portability-fixture"\n\n[workspace.runtime]\ntargets = ["x86_64-pc-windows-gnullvm"]\n\n[toolchain]\nchannel = "stable"\nversion = "1.97.0"\ndate = "2026-07-09"\n\n[[project]]\nname = "portability-fixture"\npath = "."\n''')
+          (root/"Cargo.toml").write_text('''[package]\nname = "portability-fixture"\nversion = "0.1.0"\nedition = "2024"\nbuild = "build.rs"\n''')
+          (root/"Cargo.lock").write_text('''version = 4\n\n[[package]]\nname = "portability-fixture"\nversion = "0.1.0"\n''')
+          (root/"build.rs").write_text('''fn main() { println!("cargo:rustc-env=BUILDER_SOURCE_ROOT={}", std::env::var("CARGO_MANIFEST_DIR").unwrap()); }\n''')
+          (root/"src").mkdir(exist_ok=True)
+          lines=[f"pub fn value_{i}() -> u64 {{ {i} }}\n" for i in range(800)]
+          lines += ["pub fn selected() -> u64 { 1 }\n", '''#[cfg(test)]\nmod tests {\n    #[test]\n    fn current_source_root_and_value_are_correct() {\n        assert_eq!(env!("BUILDER_SOURCE_ROOT"), std::env::var("EXPECTED_SOURCE_ROOT").unwrap(), "BUILD_SCRIPT_SOURCE_ROOT_STALE");\n        assert_eq!(super::selected(), 1);\n    }\n}\n''']
+          (root/"src/lib.rs").write_text("".join(lines))
+          print(root)
+          PY
+      - name: Build baseline through Vapor and capture exact target root
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$(cygpath -w 'C:\vapor-portability\repo')"
+          log="$(cygpath -u "$RUNNER_TEMP")/baseline.log"
+          EXPECTED_SOURCE_ROOT='C:\vapor-portability\repo' RUSTC_BOOTSTRAP=1 RUSTFLAGS=-Zincremental-info "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test 2>&1 | tee "$log"
+          python - "$log" "$RUNNER_TEMP" "$LOCALAPPDATA" <<'PY'
+          import json, pathlib, shutil, sys
+          log=pathlib.Path(sys.argv[1]).read_text(errors="replace")
+          values=[line.split(":",1)[1].strip() for line in log.splitlines() if line.strip().startswith("cargo_target_dir:")]
+          if len(values)!=1: raise SystemExit("Vapor did not report exactly one Cargo target directory")
+          target=pathlib.Path(values[0]).resolve()
+          data=pathlib.Path(sys.argv[3])/"Vapor"
+          build=data/"cache"/"build"
+          rel=target.relative_to(build)
+          if len(rel.parts)<4 or rel.parts[2]!="projects": raise SystemExit(f"unexpected Vapor Cargo target layout: {rel}")
+          host_target=build/rel.parts[0]/rel.parts[1]
+          out=pathlib.Path(sys.argv[2])/"cargo-target-snapshot"/"host-target"
+          out.parent.mkdir(parents=True,exist_ok=True)
+          shutil.copytree(host_target,out)
+          meta={"relative_root":(pathlib.Path("cache/build")/rel.parts[0]/rel.parts[1]).as_posix(),"target_dir":rel.as_posix()}
+          (out.parent/"snapshot.json").write_text(json.dumps(meta,indent=2))
+          print("Vapor target root:",target)
+          print("Snapshot root:",host_target)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vapor-managed-cargo-target
+          path: ${{ runner.temp }}\cargo-target-snapshot\
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: Measure warm edit on donor runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          p=Path(r"C:\vapor-portability\repo\src\lib.rs")
+          s=p.read_text().replace("pub fn selected() -> u64 { 1 }", "pub fn selected() -> u64 { 2 }").replace("assert_eq!(super::selected(), 1);", "assert_eq!(super::selected(), 2);")
+          p.write_text(s)
+          PY
+          root="$(cygpath -w 'C:\vapor-portability\repo')"
+          EXPECTED_SOURCE_ROOT='C:\vapor-portability\repo' RUSTC_BOOTSTRAP=1 RUSTFLAGS=-Zincremental-info "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test
+
+  consumer:
+    name: Restore on independent Windows runner B
+    needs: donor
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Download Vapor-managed target tree
+        uses: actions/download-artifact@v4
+        with:
+          name: vapor-managed-cargo-target
+          path: ${{ runner.temp }}\cargo-target-snapshot
+      - name: Install signed Vapor and pinned temporary Developer helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, json, os, pathlib, re, subprocess, urllib.request, zipfile
+          origin="https://vapor.ghf-studios.site"; platform="windows-x86_64"; target="x86_64-pc-windows-gnullvm"; key_id="vapor-release-2026-11-24"
+          raw_key=bytes.fromhex("1e3ab22c2cf6cb7c67cf92ca5a9e242e8fc697c15ed04589da4cbd7ed1842a43")
+          api=f"{origin}/api/updates/v1/vapor/stable/{platform}/latest.json"
+          manifest_bytes=urllib.request.urlopen(api,timeout=30).read(65537); sig=urllib.request.urlopen(api+".sig",timeout=30).read(256).decode().strip()
+          if len(manifest_bytes)>65536 or not re.fullmatch(r"[0-9a-f]{128}",sig): raise SystemExit("invalid signed release metadata")
+          manifest=json.loads(manifest_bytes); version=manifest.get("version")
+          if manifest.get("key_id")!=key_id or manifest.get("channel")!="stable" or manifest.get("platform")!=platform or not re.fullmatch(r"0\.5\.0-pre-alpha-(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",str(version)): raise SystemExit("unexpected Vapor release identity")
+          setup=manifest.get("setup",{}); expected=f"{origin}/api/updates/v1/vapor/releases/{version}/{platform}/vapor-setup.exe"
+          if setup.get("url")!=expected or not isinstance(setup.get("size"),int) or not re.fullmatch(r"[0-9a-f]{64}",str(setup.get("sha256"))): raise SystemExit("invalid signed setup metadata")
+          temp=pathlib.Path(os.environ["RUNNER_TEMP"]); pub=temp/"release-public.der"; pub.write_bytes(bytes.fromhex("302a300506032b6570032100")+raw_key)
+          (temp/"manifest.json").write_bytes(manifest_bytes); (temp/"manifest.sig").write_bytes(bytes.fromhex(sig))
+          subprocess.run(["openssl","pkeyutl","-verify","-pubin","-keyform","DER","-inkey",str(pub),"-rawin","-in",str(temp/"manifest.json"),"-sigfile",str(temp/"manifest.sig")],check=True,stdout=subprocess.DEVNULL)
+          setup_bytes=urllib.request.urlopen(setup["url"],timeout=120).read(setup["size"]+1)
+          if len(setup_bytes)!=setup["size"] or hashlib.sha256(setup_bytes).hexdigest()!=setup["sha256"]: raise SystemExit("signed setup digest mismatch")
+          url="https://github.com/GHF-Studios/Vapor-Client/releases/download/temp-vapor-role-cli-bootstrap-c882131/vapor-role-cli-bootstrap-c882131.zip"; size=47314759; digest="ac1bbc12d6395aa8b1464ba28fa067df431081d82f9bdcafe87228f630a3ec49"
+          bundle=urllib.request.urlopen(url,timeout=180).read(size+1)
+          if len(bundle)!=size or hashlib.sha256(bundle).hexdigest()!=digest: raise SystemExit("pinned helper archive digest mismatch")
+          helper=temp/"vapor-role-cli-bootstrap"; (helper/"bin"/target).mkdir(parents=True)
+          z=zipfile.ZipFile(__import__("io").BytesIO(bundle)); allowed={f"bin/{target}/vapor.exe",f"bin/{target}/vapor-installer.exe",f"bin/{target}/vapor-client-service.exe",f"bin/{target}/libunwind.dll","bootstrap-manifest.json","README.txt"}
+          if len(z.infolist())!=len(allowed) or {x.filename for x in z.infolist()}!=allowed: raise SystemExit("unexpected helper archive members")
+          hm=json.loads(z.read("bootstrap-manifest.json"))
+          if hm.get("artifact")!="vapor-role-cli-bootstrap" or hm.get("target")!=target or hm.get("source_revision")!="430abd0b38e3e1a0b9a2a4d2e9b961a895a35622": raise SystemExit("helper identity mismatch")
+          for name,m in hm["files"].items():
+              data=z.read(name)
+              if len(data)!=m["size"] or hashlib.sha256(data).hexdigest()!=m["sha256"]: raise SystemExit("helper file digest mismatch: "+name)
+              out=helper.joinpath(*pathlib.PurePosixPath(name).parts); out.parent.mkdir(parents=True,exist_ok=True); out.write_bytes(data)
+          setup_path=temp/"bootstrap"/"bin"/target/"vapor-setup.exe"; setup_path.parent.mkdir(parents=True); setup_path.write_bytes(setup_bytes)
+          with open(os.environ["GITHUB_ENV"],"a") as f:
+              f.write(f"VAPOR_BOOTSTRAP_SETUP={subprocess.check_output(['cygpath','-u',str(setup_path)],text=True).strip()}\nVAPOR_BOOTSTRAP_VERSION={version}\nVAPOR_HELPER_ROOT={subprocess.check_output(['cygpath','-u',str(helper)],text=True).strip()}\n")
+          PY
+      - name: Install Vapor and provision its managed toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$VAPOR_BOOTSTRAP_SETUP" install --channel stable
+          data_root="$(cygpath -u "$LOCALAPPDATA")/Vapor"
+          app_root="$data_root/apps/vapor"
+          test "$(cat "$app_root/active.version")" = "$VAPOR_BOOTSTRAP_VERSION"
+          app_release="$app_root/releases/$VAPOR_BOOTSTRAP_VERSION"
+          export VAPOR_HOME="$(cygpath -w "$app_release")"
+          vapor_bin="$app_release/bin/x86_64-pc-windows-gnullvm"
+          helper_bin="$VAPOR_HELPER_ROOT/bin/x86_64-pc-windows-gnullvm"
+          export VAPOR_RELEASE_CLI="$helper_bin/vapor.exe"
+          installer="$helper_bin/vapor-installer.exe"
+          echo "VAPOR_HOME=$VAPOR_HOME" >> "$GITHUB_ENV"
+          echo "VAPOR_RELEASE_CLI=$VAPOR_RELEASE_CLI" >> "$GITHUB_ENV"
+          echo "VAPOR_INSTALLER=$installer" >> "$GITHUB_ENV"
+          echo "$(cygpath -w "$vapor_bin")" >> "$GITHUB_PATH"
+          export PATH="$vapor_bin:$helper_bin:$PATH"
+          "$installer" toolchain install
+          "$installer" superworkspace create --app-root "$VAPOR_HOME"
+          "$VAPOR_RELEASE_CLI" --help >/dev/null
+      - name: Recreate identical source and restore Vapor target tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, pathlib, shutil
+          base=pathlib.Path(os.environ["RUNNER_TEMP"])/"cargo-target-snapshot"
+          meta=json.loads((base/"snapshot.json").read_text())
+          destination=pathlib.Path(os.environ["LOCALAPPDATA"])/"Vapor"/meta["relative_root"]
+          if destination.exists(): raise SystemExit("target destination unexpectedly exists before restore")
+          shutil.copytree(base/"host-target",destination)
+          root=pathlib.Path(r"C:\vapor-portability\repo"); root.mkdir(parents=True,exist_ok=True)
+          (root/"Workspace.vapor.toml").write_text('''schema = 1\n\n[workspace]\nname = "portability-fixture"\norganization = "temporary"\nversion = "0.1.0"\nrepository = "https://example.invalid/portability-fixture"\n\n[workspace.runtime]\ntargets = ["x86_64-pc-windows-gnullvm"]\n\n[toolchain]\nchannel = "stable"\nversion = "1.97.0"\ndate = "2026-07-09"\n\n[[project]]\nname = "portability-fixture"\npath = "."\n''')
+          (root/"Cargo.toml").write_text('''[package]\nname = "portability-fixture"\nversion = "0.1.0"\nedition = "2024"\nbuild = "build.rs"\n''')
+          (root/"Cargo.lock").write_text('''version = 4\n\n[[package]]\nname = "portability-fixture"\nversion = "0.1.0"\n''')
+          (root/"build.rs").write_text('''fn main() { println!("cargo:rustc-env=BUILDER_SOURCE_ROOT={}", std::env::var("CARGO_MANIFEST_DIR").unwrap()); }\n''')
+          (root/"src").mkdir(exist_ok=True)
+          lines=[f"pub fn value_{i}() -> u64 {{ {i} }}\n" for i in range(800)]
+          lines += ["pub fn selected() -> u64 { 2 }\n", '''#[cfg(test)]\nmod tests {\n    #[test]\n    fn current_source_root_and_value_are_correct() {\n        assert_eq!(env!("BUILDER_SOURCE_ROOT"), std::env::var("EXPECTED_SOURCE_ROOT").unwrap(), "BUILD_SCRIPT_SOURCE_ROOT_STALE");\n        assert_eq!(super::selected(), 2);\n    }\n}\n''']
+          (root/"src/lib.rs").write_text("".join(lines))
+          print("Restored target root:",pathlib.Path(os.environ["LOCALAPPDATA"])/"Vapor"/meta["relative_root"])
+          PY
+      - name: Test relocated snapshot at its original path
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$(cygpath -w 'C:\vapor-portability\repo')"
+          EXPECTED_SOURCE_ROOT='C:\vapor-portability\repo' RUSTC_BOOTSTRAP=1 RUSTFLAGS=-Zincremental-info "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test
+      - name: Test relocation behavior and identify stale build-script output
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv /c/vapor-portability/repo /c/vapor-portability/relocated
+          root="$(cygpath -w 'C:\vapor-portability\relocated')"
+          log="$(cygpath -u "$RUNNER_TEMP")/relocation.log"
+          set +e
+          EXPECTED_SOURCE_ROOT='C:\vapor-portability\relocated' RUSTC_BOOTSTRAP=1 RUSTFLAGS=-Zincremental-info "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test >"$log" 2>&1
+          status=$?
+          set -e
+          cat "$log"
+          if [[ $status -eq 0 ]]; then echo 'Relocated snapshot passed; no stale build-script path reproduced.'; exit 0; fi
+          grep -F 'BUILD_SCRIPT_SOURCE_ROOT_STALE' "$log" || { echo "Unexpected relocated test failure (exit $status)" >&2; exit "$status"; }
+          echo 'Confirmed: Cargo reused a stale path-sensitive build-script result after relocation.'
