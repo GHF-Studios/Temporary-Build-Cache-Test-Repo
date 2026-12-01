@@ -24,7 +24,7 @@ jobs:
           pacman -Syu --noconfirm curl python zstd
           grep "^PRETTY_NAME=" /etc/os-release
           pacman -Q glibc gcc binutils
-          ldd --version | head -1
+          ldd --version | sed -n '1p'
       - name: Install standalone Vapor and its managed toolchain
         run: |
           set -euo pipefail
@@ -113,7 +113,7 @@ jobs:
           pacman -Syu --noconfirm curl python zstd
           grep "^PRETTY_NAME=" /etc/os-release
           pacman -Q glibc gcc binutils
-          ldd --version | head -1
+          ldd --version | sed -n '1p'
       - name: Install standalone Vapor and its managed toolchain
         run: |
           set -euo pipefail
