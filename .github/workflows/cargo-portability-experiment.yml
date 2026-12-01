@@ -153,7 +153,7 @@ jobs:
         run: |
           set -euo pipefail
           root="$(cygpath -w 'C:\vapor-portability\repo')"
-          "$VAPOR_RELEASE_CLI" sdk --workspace "$root" workspace resolve-lockfile
+          "$VAPOR_RELEASE_CLI" sdk --yes --workspace "$root" workspace resolve-lockfile
           test -s /c/vapor-portability/repo/Cargo.lock
       - name: Build baseline through Vapor and capture exact target root
         shell: bash
