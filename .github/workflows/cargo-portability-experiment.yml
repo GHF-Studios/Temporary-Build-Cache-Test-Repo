@@ -1,16 +1,20 @@
 name: Cargo target portability experiment
 
 on:
-  push:
-    branches: [main]
-    paths: [.github/workflows/cargo-portability-experiment.yml]
   workflow_dispatch:
+    inputs:
+      donor_run_id:
+        description: Existing run whose donor target artifact should be restored
+        required: true
+        type: string
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   donor:
+    if: github.event_name == 'push'
     name: Build baseline on Windows runner A
     runs-on: windows-2022
     timeout-minutes: 45
@@ -170,6 +174,7 @@ jobs:
   consumer:
     name: Restore on independent Windows runner B
     needs: donor
+    if: always() && (github.event_name == 'workflow_dispatch' || needs.donor.result == 'success')
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
@@ -181,6 +186,8 @@ jobs:
         with:
           name: vapor-managed-cargo-target
           path: ${{ runner.temp }}\cargo-target-snapshot
+          run-id: ${{ inputs.donor_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Install signed Vapor and pinned temporary Developer helper
         shell: bash
         run: |
@@ -218,7 +225,7 @@ jobs:
                   (bootstrap_bin/"libunwind.dll").write_bytes(data)
               else:
                   out=helper.joinpath(*pathlib.PurePosixPath(name).parts); out.parent.mkdir(parents=True,exist_ok=True); out.write_bytes(data)
-          setup_path=temp/"bootstrap"/"bin"/target/"vapor-setup.exe"; setup_path.parent.mkdir(parents=True); setup_path.write_bytes(setup_bytes)
+          setup_path=temp/"bootstrap"/"bin"/target/"vapor-setup.exe"; setup_path.parent.mkdir(parents=True,exist_ok=True); setup_path.write_bytes(setup_bytes)
           with open(os.environ["GITHUB_ENV"],"a") as f:
               f.write(f"VAPOR_BOOTSTRAP_SETUP={subprocess.check_output(['cygpath','-u',str(setup_path)],text=True).strip()}\nVAPOR_BOOTSTRAP_VERSION={version}\nVAPOR_HELPER_ROOT={subprocess.check_output(['cygpath','-u',str(helper)],text=True).strip()}\n")
           PY
