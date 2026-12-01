@@ -1,6 +1,8 @@
 name: Cargo target portability experiment
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       build_donor:
