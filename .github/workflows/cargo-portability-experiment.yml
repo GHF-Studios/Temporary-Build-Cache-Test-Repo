@@ -361,7 +361,7 @@ jobs:
           PY
           root="$(cygpath -w 'C:\vapor-portability\repo')"
           log="$(cygpath -u "$RUNNER_TEMP")/post-restore-edit.log"
-          CARGO_LOG='cargo::core::compiler::fingerprint=trace' EXPECTED_SOURCE_ROOT='C:\vapor-portability\repo' "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test 2>&1 | tee "$log"
+          RUSTC_LOG='rustc_incremental::persist::fs=debug' CARGO_LOG='cargo::core::compiler::fingerprint=trace' EXPECTED_SOURCE_ROOT='C:\vapor-portability\repo' "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test 2>&1 | tee "$log"
           grep -F 'Compiling portability-fixture' "$log"
           if grep -F 'Compiling portable-core' "$log" || grep -F 'Compiling portable-macro' "$log"; then
             echo 'Unexpected dependency rebuild after a local source edit.' >&2
