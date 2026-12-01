@@ -136,6 +136,13 @@ jobs:
           (root/"src/lib.rs").write_text('''use serde::{Deserialize, Serialize};\n\nportable_macro::identity!(pub fn selected() -> u64 { 1 });\n\n#[derive(Serialize, Deserialize)]\nstruct Record { value: u64 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn restored_graph_and_source_root_are_correct() {\n        assert_eq!(env!("BUILDER_SOURCE_ROOT"), std::env::var("EXPECTED_SOURCE_ROOT").unwrap(), "BUILD_SCRIPT_SOURCE_ROOT_STALE");\n        assert_eq!(super::selected() + portable_core::stable_dependency_value(), 41);\n        let record = super::Record { value: 1 };\n        assert_eq!(serde_json::to_string(&record).unwrap(), "{\\"value\\":1}");\n    }\n}\n''')
           print(root)
           PY
+      - name: Resolve fixture lockfile through Vapor-managed Cargo
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$(cygpath -w 'C:\vapor-portability\repo')"
+          "$VAPOR_RELEASE_CLI" sdk --workspace "$root" workspace resolve-lockfile --online
+          test -s /c/vapor-portability/repo/Cargo.lock
       - name: Build baseline through Vapor and capture exact target root
         shell: bash
         run: |
