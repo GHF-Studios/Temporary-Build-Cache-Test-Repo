@@ -312,14 +312,14 @@ jobs:
           (root/".cargo").mkdir(exist_ok=True)
           (root/".cargo/config.toml").write_text('''[build]\nrustflags = ["-Zincremental-info"]\n\n[env]\nRUSTC_BOOTSTRAP = "1"\n''')
           (root/"src").mkdir(exist_ok=True)
-          (root/"src/lib.rs").write_text('''portable_macro::identity!(pub fn selected() -> u64 { 2 });
+          (root/"src/lib.rs").write_text('''portable_macro::identity!(pub fn selected() -> u64 { 1 });
           
           #[cfg(test)]
           mod tests {
               #[test]
               fn restored_graph_and_source_root_are_correct() {
                   assert_eq!(env!("BUILDER_SOURCE_ROOT"), std::env::var("EXPECTED_SOURCE_ROOT").unwrap(), "BUILD_SCRIPT_SOURCE_ROOT_STALE");
-                  assert_eq!(super::selected() + portable_core::stable_dependency_value(), 42);
+                  assert_eq!(super::selected() + portable_core::stable_dependency_value(), 41);
               }
           }
           ''')
@@ -337,6 +337,26 @@ jobs:
           root="$(cygpath -w 'C:\vapor-portability\repo')"
           echo '=== restored Vapor-managed target tree ==='
           CARGO_LOG='cargo::core::compiler::fingerprint=trace' EXPECTED_SOURCE_ROOT='C:\vapor-portability\repo' "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test
+      - name: Test post-restore incremental behavior after a real source edit
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          p=Path(r"C:\vapor-portability\repo\src\lib.rs")
+          s=p.read_text()
+          if s.count("pub fn selected() -> u64 { 1 }") != 1 or s.count("stable_dependency_value(), 41") != 1:
+              raise SystemExit("unexpected fixture source before consumer edit")
+          p.write_text(s.replace("pub fn selected() -> u64 { 1 }", "pub fn selected() -> u64 { 2 }").replace("stable_dependency_value(), 41", "stable_dependency_value(), 42"))
+          PY
+          root="$(cygpath -w 'C:\vapor-portability\repo')"
+          log="$(cygpath -u "$RUNNER_TEMP")/post-restore-edit.log"
+          CARGO_LOG='cargo::core::compiler::fingerprint=trace' EXPECTED_SOURCE_ROOT='C:\vapor-portability\repo' "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test 2>&1 | tee "$log"
+          grep -F 'Compiling portability-fixture' "$log"
+          if grep -F 'Compiling portable-core' "$log" || grep -F 'Compiling portable-macro' "$log"; then
+            echo 'Unexpected dependency rebuild after a local source edit.' >&2
+            exit 1
+          fi
       - name: Test relocation behavior and identify stale build-script output
         shell: bash
         run: |
