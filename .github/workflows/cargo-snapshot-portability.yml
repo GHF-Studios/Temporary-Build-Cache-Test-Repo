@@ -1,0 +1,146 @@
+name: Cargo snapshot portability research
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/cargo-snapshot-portability.yml
+permissions:
+  contents: read
+jobs:
+  seed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Install standalone Vapor and its managed toolchain
+        run: |
+          set -euo pipefail
+          version=0.5.0-pre-alpha-0.1.1
+          curl -fsSLo "$RUNNER_TEMP/vapor-setup" "https://vapor.ghf-studios.site/api/updates/v1/vapor/releases/$version/linux-x86_64/vapor-setup"
+          chmod 0755 "$RUNNER_TEMP/vapor-setup"
+          "$RUNNER_TEMP/vapor-setup" install --channel stable
+          bin="$HOME/.local/share/vapor/apps/vapor/releases/$version/bin/x86_64-unknown-linux-gnu"
+          test -x "$bin/vapor"
+          "$bin/vapor-installer" toolchain install
+          echo "VAPOR_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Build fixture via Vapor and archive target plus source
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/fixture-a"
+          make_workspace() {
+            local dir="$1" name="$2" with_build="$3"
+            mkdir -p "$dir/src"
+            cat > "$dir/Cargo.toml" <<EOF
+          [package]
+          name = "$name"
+          version = "0.1.0"
+          edition = "2024"
+          EOF
+            if [[ "$with_build" == yes ]]; then printf '\nbuild = "build.rs"\n' >> "$dir/Cargo.toml"; fi
+            cat > "$dir/Cargo.lock" <<EOF
+          version = 4
+          [[package]]
+          name = "$name"
+          version = "0.1.0"
+          EOF
+            cat > "$dir/Workspace.vapor.toml" <<EOF
+          schema = 1
+          [workspace]
+          name = "$name"
+          organization = "temporary"
+          version = "0.1.0"
+          repository = "https://example.invalid/$name"
+          [workspace.runtime]
+          targets = ["x86_64-unknown-linux-gnu"]
+          [toolchain]
+          channel = "stable"
+          version = "1.97.0"
+          date = "2026-07-09"
+          [[project]]
+          name = "$name"
+          path = "."
+          EOF
+          }
+          make_workspace "$root/incremental" "portable-incremental-fixture" no
+          python3 - "$root/incremental/src/lib.rs" <<'PY'
+          import sys
+          with open(sys.argv[1], "w") as f:
+              f.write("#[inline(never)]\n")
+              for i in range(6000): f.write(f"pub fn value_{i}() -> u64 {{ {i} }}\n")
+              f.write("#[cfg(test)] mod tests { #[test] fn fixture_works() { assert_eq!(super::value_3000(), 3000); } }\n")
+          PY
+          make_workspace "$root/path-sensitive" "portable-path-fixture" yes
+          cat > "$root/path-sensitive/build.rs" <<'RS'
+          fn main() { println!("cargo:rustc-env=BUILDER_MANIFEST_DIR={}", std::env::var("CARGO_MANIFEST_DIR").unwrap()); }
+          RS
+          cat > "$root/path-sensitive/src/lib.rs" <<'RS'
+          const BUILDER_PATH: &str = env!("BUILDER_MANIFEST_DIR");
+          #[cfg(test)] mod tests { #[test] fn path_is_current() { assert_eq!(super::BUILDER_PATH, std::env::var("EXPECTED_CHECKOUT").unwrap()); } }
+          RS
+          echo "runner=$(hostname)"; uname -a; ldd --version | head -1
+          "$VAPOR_BIN/vapor" sdk --workspace "$root/incremental" build
+          "$VAPOR_BIN/vapor" sdk --workspace "$root/incremental" test
+          EXPECTED_CHECKOUT="$root/path-sensitive" "$VAPOR_BIN/vapor" sdk --workspace "$root/path-sensitive" test
+          mkdir -p "$RUNNER_TEMP/snapshot"
+          tar -cf "$RUNNER_TEMP/snapshot/cargo-target.tar" -C "$HOME/.local/share/vapor" cache/build/x86_64-unknown-linux-gnu
+          tar -rf "$RUNNER_TEMP/snapshot/cargo-target.tar" -C "$RUNNER_TEMP" fixture-a
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cargo-target-snapshot
+          path: ${{ runner.temp }}/snapshot/cargo-target.tar
+          retention-days: 1
+  restore:
+    needs: seed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-target-snapshot
+          path: ${{ runner.temp }}/snapshot
+      - name: Install standalone Vapor and its managed toolchain
+        run: |
+          set -euo pipefail
+          version=0.5.0-pre-alpha-0.1.1
+          curl -fsSLo "$RUNNER_TEMP/vapor-setup" "https://vapor.ghf-studios.site/api/updates/v1/vapor/releases/$version/linux-x86_64/vapor-setup"
+          chmod 0755 "$RUNNER_TEMP/vapor-setup"
+          "$RUNNER_TEMP/vapor-setup" install --channel stable
+          bin="$HOME/.local/share/vapor/apps/vapor/releases/$version/bin/x86_64-unknown-linux-gnu"
+          test -x "$bin/vapor"
+          "$bin/vapor-installer" toolchain install
+          echo "VAPOR_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Restore on second runner, relocate source, and exercise incremental edit
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "runner=$(hostname)"; uname -a; ldd --version | head -1
+          restore="$RUNNER_TEMP/restore"; mkdir -p "$restore" "$HOME/.local/share/vapor/cache/build"
+          tar -xf "$RUNNER_TEMP/snapshot/cargo-target.tar" -C "$restore"
+          cp -a "$restore/cache/build/x86_64-unknown-linux-gnu" "$HOME/.local/share/vapor/cache/build/"
+          mv "$restore/fixture-a" "$RUNNER_TEMP/fixture-b"; root="$RUNNER_TEMP/fixture-b"
+          path_log="$RUNNER_TEMP/path-sensitive.log"
+          set +e
+          EXPECTED_CHECKOUT="$root/path-sensitive" "$VAPOR_BIN/vapor" sdk --workspace "$root/path-sensitive" test >"$path_log" 2>&1
+          path_status=$?
+          set -e
+          cat "$path_log"
+          if [[ "$path_status" -ne 0 ]] && grep -Fq "$RUNNER_TEMP/fixture-a/path-sensitive" "$path_log"; then
+            echo "Confirmed stale CARGO_MANIFEST_DIR from runner A"
+          elif [[ "$path_status" -eq 0 ]]; then
+            echo "No stale path: Cargo refreshed the fixture"
+          else
+            echo "Path-sensitive test failed for an unrelated reason" >&2; exit 1
+          fi
+          python3 - "$root/incremental/src/lib.rs" <<'PY'
+          import sys
+          p=sys.argv[1]; data=open(p).read()
+          old="pub fn value_3000() -> u64 { 3000 }"; new="pub fn value_3000() -> u64 { 3001 }"
+          if old not in data: raise SystemExit("target function not found")
+          open(p,"w").write(data.replace(old,new,1).replace("assert_eq!(super::value_3000(), 3000)","assert_eq!(super::value_3000(), 3001)",1))
+          PY
+          start=$(date +%s%N)
+          "$VAPOR_BIN/vapor" sdk --workspace "$root/incremental" build
+          end=$(date +%s%N)
+          echo "relocated incremental build milliseconds=$(( (end-start)/1000000 ))"
+          "$VAPOR_BIN/vapor" sdk --workspace "$root/incremental" test
