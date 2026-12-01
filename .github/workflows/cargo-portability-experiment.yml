@@ -1,8 +1,6 @@
 name: Cargo target portability experiment
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       build_donor:
@@ -337,7 +335,7 @@ jobs:
           set -euo pipefail
           root="$(cygpath -w 'C:\vapor-portability\repo')"
           echo '=== restored Vapor-managed target tree ==='
-          EXPECTED_SOURCE_ROOT='C:\vapor-portability\repo' "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test
+          CARGO_LOG='cargo::compiler::fingerprint=trace' EXPECTED_SOURCE_ROOT='C:\vapor-portability\repo' "$VAPOR_RELEASE_CLI" sdk --workspace "$root" --verbose test
       - name: Test relocation behavior and identify stale build-script output
         shell: bash
         run: |
