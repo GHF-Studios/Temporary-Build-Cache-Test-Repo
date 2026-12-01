@@ -136,16 +136,16 @@ jobs:
           (root/".cargo/config.toml").write_text('''[build]\nrustflags = ["-Zincremental-info"]\n\n[env]\nRUSTC_BOOTSTRAP = "1"\n''')
           (root/"src").mkdir(exist_ok=True)
           (root/"src/lib.rs").write_text('''portable_macro::identity!(pub fn selected() -> u64 { 1 });
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn restored_graph_and_source_root_are_correct() {
-        assert_eq!(env!("BUILDER_SOURCE_ROOT"), std::env::var("EXPECTED_SOURCE_ROOT").unwrap(), "BUILD_SCRIPT_SOURCE_ROOT_STALE");
-        assert_eq!(super::selected() + portable_core::stable_dependency_value(), 41);
-    }
-}
-''')
+          
+          #[cfg(test)]
+          mod tests {
+              #[test]
+              fn restored_graph_and_source_root_are_correct() {
+                  assert_eq!(env!("BUILDER_SOURCE_ROOT"), std::env::var("EXPECTED_SOURCE_ROOT").unwrap(), "BUILD_SCRIPT_SOURCE_ROOT_STALE");
+                  assert_eq!(super::selected() + portable_core::stable_dependency_value(), 41);
+              }
+          }
+          ''')
           print(root)
           PY
       - name: Resolve fixture lockfile through Vapor-managed Cargo
@@ -312,16 +312,16 @@ mod tests {
           (root/".cargo/config.toml").write_text('''[build]\nrustflags = ["-Zincremental-info"]\n\n[env]\nRUSTC_BOOTSTRAP = "1"\n''')
           (root/"src").mkdir(exist_ok=True)
           (root/"src/lib.rs").write_text('''portable_macro::identity!(pub fn selected() -> u64 { 2 });
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn restored_graph_and_source_root_are_correct() {
-        assert_eq!(env!("BUILDER_SOURCE_ROOT"), std::env::var("EXPECTED_SOURCE_ROOT").unwrap(), "BUILD_SCRIPT_SOURCE_ROOT_STALE");
-        assert_eq!(super::selected() + portable_core::stable_dependency_value(), 42);
-    }
-}
-''')
+          
+          #[cfg(test)]
+          mod tests {
+              #[test]
+              fn restored_graph_and_source_root_are_correct() {
+                  assert_eq!(env!("BUILDER_SOURCE_ROOT"), std::env::var("EXPECTED_SOURCE_ROOT").unwrap(), "BUILD_SCRIPT_SOURCE_ROOT_STALE");
+                  assert_eq!(super::selected() + portable_core::stable_dependency_value(), 42);
+              }
+          }
+          ''')
           print("Restored target root:", destination)
           PY
       - name: Test restored target tree across independent Windows runners
