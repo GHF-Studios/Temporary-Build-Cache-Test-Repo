@@ -212,7 +212,12 @@ jobs:
           for name,m in hm["files"].items():
               data=z.read(name)
               if len(data)!=m["size"] or hashlib.sha256(data).hexdigest()!=m["sha256"]: raise SystemExit("helper file digest mismatch: "+name)
-              out=helper.joinpath(*pathlib.PurePosixPath(name).parts); out.parent.mkdir(parents=True,exist_ok=True); out.write_bytes(data)
+              if name.endswith("/libunwind.dll"):
+                  bootstrap_bin=temp/"bootstrap"/"bin"/target
+                  bootstrap_bin.mkdir(parents=True,exist_ok=True)
+                  (bootstrap_bin/"libunwind.dll").write_bytes(data)
+              else:
+                  out=helper.joinpath(*pathlib.PurePosixPath(name).parts); out.parent.mkdir(parents=True,exist_ok=True); out.write_bytes(data)
           setup_path=temp/"bootstrap"/"bin"/target/"vapor-setup.exe"; setup_path.parent.mkdir(parents=True); setup_path.write_bytes(setup_bytes)
           with open(os.environ["GITHUB_ENV"],"a") as f:
               f.write(f"VAPOR_BOOTSTRAP_SETUP={subprocess.check_output(['cygpath','-u',str(setup_path)],text=True).strip()}\nVAPOR_BOOTSTRAP_VERSION={version}\nVAPOR_HELPER_ROOT={subprocess.check_output(['cygpath','-u',str(helper)],text=True).strip()}\n")
