@@ -35,7 +35,7 @@ jobs:
           if len(manifest_bytes) > 65536 or not re.fullmatch(r"[0-9a-f]{128}", signature_hex): raise SystemExit("invalid signed release metadata")
           manifest = json.loads(manifest_bytes)
           version = manifest.get("version")
-          if manifest.get("key_id") != key_id or manifest.get("channel") != "stable" or manifest.get("platform") != platform or not re.fullmatch(r"0\.5\.0-pre-alpha-(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", str(version)):
+          if manifest.get("key_id") != key_id or manifest.get("channel") != "stable" or manifest.get("platform") != platform or version != "0.5.0-pre-alpha-0.1.1":
               raise SystemExit("unexpected signed Vapor release identity")
           setup = manifest.get("setup", {})
           expected_url = f"{origin}/api/updates/v1/vapor/releases/{version}/{platform}/vapor-setup.exe"
@@ -97,7 +97,11 @@ jobs:
           echo "VAPOR_INSTALLER=$installer" >> "$GITHUB_ENV"
           echo "$(cygpath -w "$vapor_bin")" >> "$GITHUB_PATH"
           export PATH="$vapor_bin:$helper_bin:$PATH"
-          "$installer" toolchain install
+          # The published 0.1.1 setup canonicalizes User Data to Win32 long-path
+          # form but constructs managed-tool paths from LOCALAPPDATA. Match the
+          # currently maintained release workflow for this toolchain operation.
+          local_app_data_windows="$(cygpath -aw "$LOCALAPPDATA")"
+          LOCALAPPDATA="\\\\?\\${local_app_data_windows}" "$installer" toolchain install
           "$installer" superworkspace create --app-root "$VAPOR_HOME"
           "$VAPOR_RELEASE_CLI" --help >/dev/null
       - name: Create deterministic fixture
@@ -190,7 +194,7 @@ jobs:
           manifest_bytes=urllib.request.urlopen(api,timeout=30).read(65537); sig=urllib.request.urlopen(api+".sig",timeout=30).read(256).decode().strip()
           if len(manifest_bytes)>65536 or not re.fullmatch(r"[0-9a-f]{128}",sig): raise SystemExit("invalid signed release metadata")
           manifest=json.loads(manifest_bytes); version=manifest.get("version")
-          if manifest.get("key_id")!=key_id or manifest.get("channel")!="stable" or manifest.get("platform")!=platform or not re.fullmatch(r"0\.5\.0-pre-alpha-(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",str(version)): raise SystemExit("unexpected Vapor release identity")
+          if manifest.get("key_id")!=key_id or manifest.get("channel")!="stable" or manifest.get("platform")!=platform or version != "0.5.0-pre-alpha-0.1.1": raise SystemExit("unexpected Vapor release identity")
           setup=manifest.get("setup",{}); expected=f"{origin}/api/updates/v1/vapor/releases/{version}/{platform}/vapor-setup.exe"
           if setup.get("url")!=expected or not isinstance(setup.get("size"),int) or not re.fullmatch(r"[0-9a-f]{64}",str(setup.get("sha256"))): raise SystemExit("invalid signed setup metadata")
           temp=pathlib.Path(os.environ["RUNNER_TEMP"]); pub=temp/"release-public.der"; pub.write_bytes(bytes.fromhex("302a300506032b6570032100")+raw_key)
@@ -233,7 +237,11 @@ jobs:
           echo "VAPOR_INSTALLER=$installer" >> "$GITHUB_ENV"
           echo "$(cygpath -w "$vapor_bin")" >> "$GITHUB_PATH"
           export PATH="$vapor_bin:$helper_bin:$PATH"
-          "$installer" toolchain install
+          # The published 0.1.1 setup canonicalizes User Data to Win32 long-path
+          # form but constructs managed-tool paths from LOCALAPPDATA. Match the
+          # currently maintained release workflow for this toolchain operation.
+          local_app_data_windows="$(cygpath -aw "$LOCALAPPDATA")"
+          LOCALAPPDATA="\\\\?\\${local_app_data_windows}" "$installer" toolchain install
           "$installer" superworkspace create --app-root "$VAPOR_HOME"
           "$VAPOR_RELEASE_CLI" --help >/dev/null
       - name: Recreate identical source and restore Vapor target tree
